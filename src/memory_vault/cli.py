@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from memory_vault.logging_config import configure_logging
@@ -48,7 +49,62 @@ def main() -> None:
     sub.add_parser("migrate", help="Run database migrations")
 
     # mcp
-    sub.add_parser("mcp", help="Start the MCP server (stdio transport)")
+    p_mcp = sub.add_parser("mcp", help="Start the MCP server")
+    p_mcp.add_argument(
+        "--transport",
+        choices=("stdio", "sse", "streamable-http"),
+        default=os.getenv("MCP_TRANSPORT", "stdio"),
+        help="MCP transport to serve. Default: %(default)s",
+    )
+    p_mcp.add_argument(
+        "--host",
+        default=os.getenv("MCP_HOST", "127.0.0.1"),
+        help="Host for network transports. Default: %(default)s",
+    )
+    p_mcp.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("MCP_PORT", "58001")),
+        help="Port for network transports. Default: %(default)s",
+    )
+    p_mcp.add_argument(
+        "--path",
+        default=os.getenv("MCP_PATH", "/mcp"),
+        help="Path for streamable HTTP transport. Default: %(default)s",
+    )
+    p_mcp.add_argument(
+        "--public-url",
+        default=os.getenv("MCP_PUBLIC_URL"),
+        help="Public base URL clients use, for MCP auth metadata.",
+    )
+    p_mcp.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Allowed Host header for remote MCP clients. May be repeated.",
+    )
+    p_mcp.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=None,
+        help="Allowed Origin header for browser-based MCP clients. May be repeated.",
+    )
+    p_mcp.add_argument(
+        "--no-auth",
+        action="store_true",
+        default=os.getenv("MCP_AUTH_ENABLED", "true").lower() in ("false", "0", "no", "off"),
+        help="Disable bearer-token auth for network transports.",
+    )
+    p_mcp.add_argument(
+        "--no-dns-rebinding-protection",
+        action="store_true",
+        default=os.getenv("MCP_DNS_REBINDING_PROTECTION", "true").lower()
+        in ("false", "0", "no", "off"),
+        help=(
+            "Disable Host/Origin allowlist checks. Use on a trusted LAN (behind "
+            "bearer auth) so any client can reach the server by any hostname/IP."
+        ),
+    )
 
     # api
     sub.add_parser("api", help="Start the REST API server (uvicorn)")
@@ -103,7 +159,17 @@ def main() -> None:
     elif args.command == "mcp":
         from memory_vault.mcp.server import main as mcp_main
 
-        mcp_main()
+        mcp_main(
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            path=args.path,
+            public_url=args.public_url,
+            auth_enabled=not args.no_auth,
+            allowed_hosts=args.allowed_host,
+            allowed_origins=args.allowed_origin,
+            dns_rebinding_protection=not args.no_dns_rebinding_protection,
+        )
     elif args.command == "api":
         from memory_vault.api.server import main as api_main
 

@@ -251,7 +251,7 @@ Global exception handler returns generic 500 with no traceback. `psycopg.Operati
 
 ## MCP Server
 
-Memory Vault's MCP server exposes Memory Vault to Claude Desktop and Claude Code via the [Model Context Protocol](https://modelcontextprotocol.io/). Transport is **stdio** — no HTTP, no ports.
+Memory Vault's MCP server exposes Memory Vault to Claude Desktop and Claude Code via the [Model Context Protocol](https://modelcontextprotocol.io/). The default transport is **stdio** — a local subprocess, no HTTP, no ports. It can also serve a shared **Streamable HTTP** (or SSE) endpoint for multiple clients/machines; the network transports enforce bearer-token auth (the same `api_tokens` as the REST API) and Host/Origin validation for DNS rebinding protection. See `memory-vault mcp --help` and the `MCP_*` variables in `.env.example`.
 
 ### Tools
 
@@ -353,7 +353,9 @@ memory-vault space create / list
 memory-vault migrate             # run pending migrations (idempotent)
 memory-vault diagnose            # produce a redacted diagnostic zip
 memory-vault api                 # start the REST API (uvicorn)
-memory-vault mcp                 # start the MCP server (stdio)
+memory-vault mcp                 # start the MCP server (stdio, default)
+memory-vault mcp --transport streamable-http --host 0.0.0.0 --port 58001
+                                 # shared network MCP endpoint (bearer auth)
 ```
 
 The diagnostic bundler is the entry point for bug reports — see [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

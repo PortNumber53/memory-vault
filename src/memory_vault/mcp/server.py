@@ -17,15 +17,20 @@ Resources:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import decimal
 import hashlib
+import hmac
 import json
 import logging
+import os
 import sys
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -37,7 +42,10 @@ _project_root = str(Path(__file__).parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
+from mcp.server.auth.provider import AccessToken  # noqa: E402
+from mcp.server.auth.settings import AuthSettings  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
 from memory_vault.models.db import (  # noqa: E402
     execute_query,
@@ -128,7 +136,137 @@ def _budget_results(results: list[dict], max_tokens: int) -> tuple[list[dict], b
 # MCP server instance
 # ---------------------------------------------------------------------------
 
+MCPTransport = Literal["stdio", "sse", "streamable-http"]
+
 mcp = MCPServer("memory-vault")
+
+
+class MemoryVaultTokenVerifier:
+    """Validate MCP bearer tokens against the existing api_tokens table."""
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        presented_hash = hashlib.sha256(token.encode()).hexdigest()
+        rows = await fetch_all(
+            """SELECT id, token_hash FROM api_tokens
+               WHERE revoked_at IS NULL""",
+        )
+
+        matched_id = None
+        for row in rows:
+            if hmac.compare_digest(presented_hash, row["token_hash"]):
+                matched_id = row["id"]
+                break
+
+        if matched_id is None:
+            return None
+
+        await execute_query(
+            "UPDATE api_tokens SET last_used_at = now() WHERE id = %s",
+            (matched_id,),
+        )
+        return AccessToken(token=token, client_id="memory-vault", scopes=[])
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.lower() not in ("false", "0", "no", "off")
+
+
+def _csv_env(name: str) -> list[str]:
+    value = os.getenv(name, "")
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _network_defaults(host: str, port: int) -> tuple[list[str], list[str]]:
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+    if host not in ("0.0.0.0", "::"):
+        hosts.append(f"{host}:*")
+        origins.extend([f"http://{host}:*", f"https://{host}:*"])
+
+    return hosts, origins
+
+
+def _configure_network_server(
+    *,
+    transport: MCPTransport,
+    host: str,
+    port: int,
+    path: str,
+    auth_enabled: bool,
+    public_url: str | None,
+    allowed_hosts: Sequence[str] | None,
+    allowed_origins: Sequence[str] | None,
+    dns_rebinding_protection: bool = True,
+) -> dict:
+    """Build run() kwargs for a network transport and inject auth on ``mcp``.
+
+    In the mcp 2.x API host/port/path/transport_security are ``run()`` kwargs
+    (no longer ``mcp.settings.*``), while auth is read from ``mcp.settings.auth``
+    and ``mcp._token_verifier`` when the ASGI app is built inside ``run()`` —
+    so setting them here, just before ``run()``, is honored.
+
+    ``dns_rebinding_protection`` gates the Host/Origin allowlist. The allowlist
+    only supports exact matches or ``base:*`` port wildcards — there is no
+    full-host wildcard — so enumerating every name a client might use is
+    brittle. On a trusted LAN behind bearer-token auth it is reasonable to turn
+    it off (``MCP_DNS_REBINDING_PROTECTION=false``) so any client on the network
+    can reach the server regardless of the hostname/IP it dials.
+    """
+    explicit_hosts = allowed_hosts or _csv_env("MCP_ALLOWED_HOSTS")
+    default_hosts, default_origins = _network_defaults(host, port)
+    configured_hosts = list(explicit_hosts or default_hosts)
+    configured_origins = list(
+        allowed_origins or _csv_env("MCP_ALLOWED_ORIGINS") or default_origins
+    )
+
+    if dns_rebinding_protection and host in ("0.0.0.0", "::") and not explicit_hosts:
+        logger.warning(
+            "Remote MCP is bound to %s:%s with DNS-rebinding protection ON but "
+            "no explicit allowed hosts — only localhost will be accepted. Set "
+            "MCP_ALLOWED_HOSTS / --allowed-host for each hostname/IP clients "
+            "will use, or set MCP_DNS_REBINDING_PROTECTION=false on a trusted LAN.",
+            host,
+            port,
+        )
+
+    run_kwargs: dict = {
+        "host": host,
+        "port": port,
+        "transport_security": TransportSecuritySettings(
+            enable_dns_rebinding_protection=dns_rebinding_protection,
+            allowed_hosts=configured_hosts,
+            allowed_origins=configured_origins,
+        ),
+    }
+    if transport == "streamable-http":
+        run_kwargs["streamable_http_path"] = path
+
+    if auth_enabled:
+        base_url = (
+            public_url or f"http://{host if host != '0.0.0.0' else 'localhost'}:{port}"
+        ).rstrip("/")
+        resource_suffix = path if transport == "streamable-http" else ""
+        mcp._token_verifier = MemoryVaultTokenVerifier()
+        mcp.settings.auth = AuthSettings(
+            issuer_url=base_url,
+            resource_server_url=f"{base_url}{resource_suffix}",
+        )
+
+    logger.info(
+        "Starting MCP server transport=%s host=%s port=%s path=%s auth=%s dns_rebinding_protection=%s",
+        transport,
+        host,
+        port,
+        path if transport == "streamable-http" else "default",
+        "enabled" if auth_enabled else "disabled",
+        "on" if dns_rebinding_protection else "off",
+    )
+    return run_kwargs
+
 
 # ---------------------------------------------------------------------------
 # DB lifecycle
@@ -695,8 +833,119 @@ async def memory_stats() -> str:
 # ---------------------------------------------------------------------------
 
 
-def main():
-    mcp.run()
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m memory_vault.mcp",
+        description="Start the Memory Vault MCP server.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "sse", "streamable-http"),
+        default=os.getenv("MCP_TRANSPORT", "stdio"),
+        help="MCP transport to serve. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.getenv("MCP_HOST", "127.0.0.1"),
+        help="Host for network transports. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("MCP_PORT", "58001")),
+        help="Port for network transports. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--path",
+        default=os.getenv("MCP_PATH", "/mcp"),
+        help="Path for streamable HTTP transport. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--public-url",
+        default=os.getenv("MCP_PUBLIC_URL"),
+        help="Public base URL clients use, for MCP auth metadata.",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Allowed Host header for remote MCP clients. May be repeated.",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=None,
+        help="Allowed Origin header for browser-based MCP clients. May be repeated.",
+    )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        default=not _env_bool("MCP_AUTH_ENABLED", True),
+        help="Disable bearer-token auth for network transports.",
+    )
+    parser.add_argument(
+        "--no-dns-rebinding-protection",
+        action="store_true",
+        default=not _env_bool("MCP_DNS_REBINDING_PROTECTION", True),
+        help=(
+            "Disable Host/Origin allowlist checks. Use on a trusted LAN (behind "
+            "bearer auth) so any client can reach the server by any hostname/IP."
+        ),
+    )
+    return parser
+
+
+def main(
+    *,
+    transport: MCPTransport | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    path: str | None = None,
+    public_url: str | None = None,
+    auth_enabled: bool | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    dns_rebinding_protection: bool | None = None,
+    argv: Sequence[str] | None = None,
+) -> None:
+    if transport is None:
+        args = _build_parser().parse_args(argv)
+        transport = args.transport
+        host = args.host
+        port = args.port
+        path = args.path
+        public_url = args.public_url
+        auth_enabled = not args.no_auth
+        allowed_hosts = args.allowed_host
+        allowed_origins = args.allowed_origin
+        dns_rebinding_protection = not args.no_dns_rebinding_protection
+
+    host = host or os.getenv("MCP_HOST", "127.0.0.1")
+    port = port or int(os.getenv("MCP_PORT", "58001"))
+    path = path or os.getenv("MCP_PATH", "/mcp")
+    auth_enabled = _env_bool("MCP_AUTH_ENABLED", True) if auth_enabled is None else auth_enabled
+    dns_rebinding_protection = (
+        _env_bool("MCP_DNS_REBINDING_PROTECTION", True)
+        if dns_rebinding_protection is None
+        else dns_rebinding_protection
+    )
+
+    if transport == "stdio":
+        mcp.run("stdio")
+        return
+
+    run_kwargs = _configure_network_server(
+        transport=transport,
+        host=host,
+        port=port,
+        path=path,
+        auth_enabled=auth_enabled,
+        public_url=public_url,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+        dns_rebinding_protection=dns_rebinding_protection,
+    )
+    mcp.run(transport, **run_kwargs)
 
 
 if __name__ == "__main__":

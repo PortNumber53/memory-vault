@@ -179,7 +179,7 @@ Three things are deliberate about this stack:
 - **React 19 + Vite + TanStack Query** — web dashboard, baked into the main Docker image
 - **Cytoscape.js + cose-bilkent** — force-directed knowledge graph rendering on the dashboard
 - **Docker** — one-command deployment with `docker compose up`
-- **MCP** — Claude integration via FastMCP (stdio transport)
+- **MCP** — Claude integration via the mcp 2.x `MCPServer` (stdio + optional Streamable HTTP transport)
 
 ---
 
@@ -202,6 +202,60 @@ Memory Vault exposes four tools via the [Model Context Protocol](https://modelco
 |----------|-------------|
 | `memory://spaces` | List all memory spaces with chunk counts |
 | `memory://stats` | Current system statistics |
+
+### Shared Network MCP Server
+
+For multiple LLM clients or machines, run Memory Vault as a Streamable HTTP MCP
+server. This exposes one shared MCP endpoint backed by the same Postgres memory
+database:
+
+```bash
+# Create a bearer token for MCP clients
+memory-vault token create mcp-shared
+
+# Start the network MCP server
+memory-vault mcp \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --port 58001 \
+  --path /mcp \
+  --public-url http://YOUR_MEMORY_VAULT_HOST:58001 \
+  --allowed-host YOUR_MEMORY_VAULT_HOST:58001
+```
+
+Clients that support remote MCP should connect to:
+
+```text
+http://YOUR_MEMORY_VAULT_HOST:58001/mcp
+Authorization: Bearer <token from memory-vault token create>
+```
+
+For LAN use, `YOUR_MEMORY_VAULT_HOST` can be a hostname or IP address. For
+internet-facing use, put this behind HTTPS and keep bearer-token auth enabled.
+The server validates Host and Origin headers for DNS rebinding protection; add
+each hostname/IP clients will use via `--allowed-host` or `MCP_ALLOWED_HOSTS`.
+Bearer tokens are the same `api_tokens` used by the REST API — create and revoke
+them with `memory-vault token`.
+
+Stdio remains the default and is available for clients that only support local
+subprocess MCP. All transport options can also be set via the `MCP_*` variables
+in `.env` (see `.env.example`).
+
+#### Run it with Docker Compose (homelab)
+
+`docker compose up --build` starts an `mcp` service alongside the API and
+Postgres, serving the shared endpoint on `MCP_PORT` (default `58001`) and
+reaching Postgres over the internal compose network. Every MCP client on your
+LAN then connects to `http://YOUR_HOST:58001/mcp` with a bearer token.
+
+The `Host`/`Origin` allowlist only supports exact matches or `host:*` port
+wildcards — there is no full-host wildcard — so enumerating every hostname/IP a
+client might dial is brittle. On a trusted LAN behind bearer auth, the compose
+`mcp` service therefore ships with `MCP_DNS_REBINDING_PROTECTION=false`, so any
+client reaches the server by any address, with the token as the security
+boundary. To lock it down instead, set `MCP_DNS_REBINDING_PROTECTION=true` and
+list each address in `MCP_ALLOWED_HOSTS`. Set `MCP_PUBLIC_URL` to the address
+clients actually use (e.g. `http://192.168.1.10:58001`).
 
 ### Setup — Claude Code
 
